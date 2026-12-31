@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepSearch · DeepSeek 搜索 API 网页版</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2"
+           stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.6-3.6"></path>
+      </svg>
+    </span>
+    <span class="brand-name">DeepSearch</span>
+  </div>
+
+  <form class="searchbox" id="searchForm" autocomplete="off">
+    <span class="searchbox-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"
+           stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.6-3.6"></path>
+      </svg>
+    </span>
+    <input id="q" type="search" placeholder="搜索网页…（支持 site: &quot;精确短语&quot; -排除 lang: after:）"
+           spellcheck="false" autofocus>
+    <button id="go" type="submit">搜索</button>
+  </form>
+</header>
+
+<main class="wrap">
+  <div class="filters">
+    <div class="chips" id="timeChips" role="tablist">
+      <button class="chip active" data-after="">全部</button>
+      <button class="chip" data-after="1">近一天</button>
+      <button class="chip" data-after="7">近一周</button>
+      <button class="chip" data-after="30">近一月</button>
+      <button class="chip" data-after="365">近一年</button>
+    </div>
+
+    <div class="selects">
+      <label>语言
+        <select id="lang">
+          <option value="">全部</option>
+          <option value="zh">中文</option>
+          <option value="en">英文</option>
+          <option value="zh,en">中+英</option>
+        </select>
+      </label>
+      <label>排序
+        <select id="sort">
+          <option value="score">相关度</option>
+          <option value="date">时间</option>
+        </select>
+      </label>
+      <label>每条
+        <select id="count">
+          <option value="10">10 条</option>
+          <option value="20" selected>20 条</option>
+          <option value="50">50 条</option>
+        </select>
+      </label>
+      <label class="switch" title="need_content=true：多花等待时间，换回完整正文">
+        <input type="checkbox" id="needContent"> 取正文
+      </label>
+    </div>
+  </div>
+
+  <div class="metaline" id="meta" hidden>
+    <span id="metaCount"></span>
+    <span class="dot">·</span>
+    <span id="metaCache" class="tag"></span>
+    <span class="dot">·</span>
+    <span id="metaLatency"></span>
+    <span class="dot">·</span>
+    <span class="muted">单次上限 50 条</span>
+  </div>
+
+  <div class="banner error" id="error" hidden></div>
+
+  <section class="results" id="results"></section>
+
+  <div class="empty" id="empty">
+    <p class="empty-title">搜点什么</p>
+    <p class="empty-sub">例：<code>DeepSeek 搜索 API 计费</code> · <code>头痛 site:msdmanuals.cn</code></p>
+  </div>
+
+  <footer class="statusbar">
+    <span id="billing">本次会话：0 次请求 · 估算 ￥0.000</span>
+    <span class="muted">计费口径：成功请求 5 元/千次，<code>count</code> 拉满不加价</span>
+  </footer>
+</main>
+
+<div class="modal" id="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <strong id="modalTitle">正文</strong>
+      <button class="modal-close" id="modalClose" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-meta" id="modalMeta"></div>
+    <pre class="modal-body" id="modalBody"></pre>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>
