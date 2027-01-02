@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""
+"""
 DeepSearch 网页版 · 本地服务端
 ------------------------------------------------
 只做三件事：
@@ -8,32 +8,36 @@ DeepSearch 网页版 · 本地服务端
   2) 代理 POST /api/search  -> https://api.deepseek.com/v1/tools/search
   3) 代理 POST /api/fetch   -> https://api.deepseek.com/v1/tools/fetch
 
-密钥：**不复制、不落盘、不打印**。
+密钥：不复制、不主动落盘、不打印完整内容。
   优先级：环境变量 DEEPSEEK_API_KEY
-       -> %USERPROFILE%\.deepseek_key（单行文本，可选兜底）
-       -> DSH 凭据库 $DSH_HOME/.credentials.yaml 的 refs.DEEPSEEK_API_KEY
+       -> 用户目录下 .deepseek_key（单行文本，可选兜底）
+       -> DSH 凭据库 .credentials.yaml 的 refs.DEEPSEEK_API_KEY
           （需显式加 --allow-dsh-credentials 才会读，默认不读）
-       -> %USERPROFILE%\.deepseek_key（单行文本，可选）
 
 只用标准库，Python 3.9+ 即可，无需 pip install。
 
 启动：
     python server.py            # 默认 127.0.0.1:8765
     python server.py --port 8888
+    python server.py --upstream-base http://127.0.0.1:9000
 """
 
 import argparse
+import http.client
 import json
 import os
+import socket
 import sys
 import time
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-BASE_URL = "https://api.deepseek.com"
+DEFAULT_UPSTREAM = "https://api.deepseek.com"
+BASE_URL = DEFAULT_UPSTREAM
 ENDPOINTS = {
     "search": BASE_URL + "/v1/tools/search",
     "fetch": BASE_URL + "/v1/tools/fetch",
@@ -45,6 +49,12 @@ HTTP_TIMEOUT = 40
 PRICE_PER_REQUEST = 5.0 / 1000.0
 
 
+def resolve_upstream_base(cli_value=None, env=None):
+    env = os.environ if env is None else env
+    raw = cli_value or env.get("DEEPSEARCH_UPSTREAM") or DEFAULT_UPSTREAM
+    return raw.strip().rstrip("/") or DEFAULT_UPSTREAM
+
+
 # ---------------------------------------------------------------- 密钥读取
 def _clean(v):
     if v is None:
@@ -53,14 +63,18 @@ def _clean(v):
     return v or None
 
 
-def _from_dsh_credentials():
+def _from_dsh_credentials(dsh_home=None, user_home=None):
     """从 DSH 凭据库里取 refs.DEEPSEEK_API_KEY，只读，不回显。"""
-    home = os.environ.get("DSH_HOME")
     candidates = []
-    if home:
-        candidates.append(Path(home) / ".credentials.yaml")
-    candidates.append(Path.home() / ".dsh" / ".credentials.yaml")
+    if dsh_home:
+        candidates.append(Path(dsh_home) / ".credentials.yaml")
+    base_home = Path(user_home) if user_home is not None else Path.home()
+    candidates.append(base_home / ".dsh" / ".credentials.yaml")
+    seen = set()
     for p in candidates:
+        if p in seen:
+            continue
+        seen.add(p)
         try:
             if not p.is_file():
                 continue
@@ -80,24 +94,33 @@ def _from_dsh_credentials():
     return None
 
 
-def load_api_key(allow_dsh=False):
-    """找密钥的顺序：env -> ~/.deepseek_key -> DSH 凭据库（后者需显式开启）。
-
-    DSH 凭据库默认不读：公开版不应该在陌生机器上悄悄去翻 ~/.dsh/.credentials.yaml。
-    """
-    key = _clean(os.environ.get("DEEPSEEK_API_KEY"))
+def resolve_api_key(env=None, user_home=None, allow_dsh=False, dsh_home=None):
+    """纯函数式密钥解析：env -> 用户目录 .deepseek_key -> DSH 凭据库（显式开启）。"""
+    env = os.environ if env is None else env
+    user_home = Path(user_home) if user_home is not None else (
+        Path(env["USERPROFILE"]) if env.get("USERPROFILE") else Path.home()
+    )
+    key = _clean(env.get("DEEPSEEK_API_KEY"))
     if key:
         return key, "env:DEEPSEEK_API_KEY"
-    f = Path.home() / ".deepseek_key"
-    if f.is_file():
-        key = _clean(f.read_text(encoding="utf-8", errors="replace").splitlines()[0] if f.stat().st_size else "")
-        if key:
-            return key, "~/.deepseek_key"
+    f = user_home / ".deepseek_key"
+    try:
+        if f.is_file():
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            key = _clean(lines[0] if lines else "")
+            if key:
+                return key, "~/.deepseek_key"
+    except OSError:
+        pass
     if allow_dsh:
-        key = _from_dsh_credentials()
+        key = _from_dsh_credentials(dsh_home=dsh_home, user_home=user_home)
         if key:
             return key, "dsh-credentials"
     return None, None
+
+
+def load_api_key(allow_dsh=False):
+    return resolve_api_key(allow_dsh=allow_dsh)
 
 
 def mask(key):
@@ -106,8 +129,18 @@ def mask(key):
     return key[:4] + "…" + ("%d chars" % len(key))
 
 
+def redact(text, key):
+    if text is None:
+        return text
+    s = str(text)
+    if key:
+        s = s.replace(key, "[REDACTED]")
+    return s
+
+
 # 密钥在 main() 里按命令行开关解析（默认不读 DSH 凭据库）
 API_KEY, KEY_SOURCE = None, None
+UPSTREAM_BASE = DEFAULT_UPSTREAM
 
 
 # ---------------------------------------------------------------- 极简缓存
@@ -135,7 +168,6 @@ class TTLCache:
     def put(self, k, payload):
         with self._lock:
             if len(self._d) >= self.max_items:
-                # 先清过期的，再不行就丢最早插入的一个
                 now = time.time()
                 for kk in [x for x, v in self._d.items() if v[0] < now]:
                     self._d.pop(kk, None)
@@ -160,45 +192,82 @@ ERROR_HINTS = {
 }
 
 
-def call_api(kind, payload):
-    """返回 (http_status, body_dict, error_message)"""
+def call_api(kind, payload, api_key=None, upstream_base=None, timeout=None):
+    """返回 (http_status, body_dict, error_message)。任何错误信息都先脱敏。"""
+    key = API_KEY if api_key is None else api_key
+    base = (upstream_base or UPSTREAM_BASE or DEFAULT_UPSTREAM).rstrip("/")
+    to = HTTP_TIMEOUT if timeout is None else timeout
+    url = base + "/v1/tools/" + kind
     req = urllib.request.Request(
-        ENDPOINTS[kind],
+        url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={
-            "Authorization": "Bearer " + API_KEY,
+            "Authorization": "Bearer " + (key or ""),
             "Content-Type": "application/json",
             "Accept": "application/json",
         },
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=to) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, json.loads(raw or "{}"), None
+            try:
+                parsed = json.loads(raw or "{}")
+            except ValueError:
+                return 502, {}, redact("上游返回非 JSON 响应", key)
+            if not isinstance(parsed, dict):
+                return 502, {}, redact("上游返回的 JSON 不是对象", key)
+            return resp.status, parsed, None
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
+        msg = None
         try:
             body = json.loads(raw)
-        except Exception:
-            body = {"raw": raw[:2000]}
-        msg = (body.get("error") or {}).get("message") if isinstance(body, dict) else None
-        msg = msg or ERROR_HINTS.get(e.code) or ("HTTP %s" % e.code)
-        return e.code, body, msg
+            if isinstance(body, dict):
+                err = body.get("error")
+                if isinstance(err, dict):
+                    msg = err.get("message")
+                msg = msg or body.get("message")
+        except ValueError:
+            pass
+        msg = redact(msg, key) or ERROR_HINTS.get(e.code) or ("HTTP %s" % e.code)
+        return e.code, {}, msg
     except urllib.error.URLError as e:
-        return 0, {}, "网络不可达：%s" % getattr(e, "reason", e)
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, (socket.timeout, TimeoutError)):
+            return 504, {}, "上游请求超时，请稍后重试"
+        return 502, {}, redact("上游连接失败：%s" % reason, key)
+    except (socket.timeout, TimeoutError):
+        return 504, {}, "上游请求超时，请稍后重试"
+    except (http.client.HTTPException, ConnectionError, OSError) as e:
+        return 502, {}, redact("上游通信异常：%s" % e, key)
     except Exception as e:  # noqa: BLE001
-        return 0, {}, "本地调用异常：%s" % e
+        return 502, {}, redact("本地调用异常：%s" % e, key)
 
 
 # ---------------------------------------------------------------- HTTP 服务
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, api_key=None, key_source=None,
+                 upstream_base=None, http_timeout=HTTP_TIMEOUT, static_dir=None):
+        super().__init__(server_address, Handler)
+        self.api_key = api_key
+        self.key_source = key_source
+        self.upstream_base = (upstream_base or DEFAULT_UPSTREAM).rstrip("/")
+        self.http_timeout = http_timeout
+        self.static_dir = Path(static_dir or STATIC_DIR).resolve()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "DeepSearchLocal/1.0"
     protocol_version = "HTTP/1.1"
 
-    # 默认日志会打完整路径（含 query），这里只记方法与状态，不记查询内容
     def log_message(self, fmt, *args):  # noqa: A003
-        sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+        # 只记方法与状态，不记查询内容；再兜底脱敏一次密钥
+        msg = redact(fmt % args, getattr(self.server, "api_key", None))
+        sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), msg))
 
     # ---------- 工具 ----------
     def _send_json(self, obj, status=200):
@@ -207,6 +276,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if status >= 400:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(data)
 
@@ -230,39 +302,61 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _read_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if n <= 0:
-            return {}
-        return json.loads(self.rfile.read(n).decode("utf-8"))
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ValueError("Content-Length 不是整数")
+        if n < 0 or n > 1024 * 1024:
+            raise ValueError("Content-Length 不合法")
+        if n == 0:
+            raise ValueError("请求体为空")
+        raw = self.rfile.read(n)
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("请求体 JSON 必须是对象")
+        return payload
 
     # ---------- 路由 ----------
     def do_GET(self):  # noqa: N802
-        p = self.path.split("?")[0]
+        p = self.path.split("?", 1)[0]
         if p == "/api/health":
+            key = self.server.api_key
             self._send_json({
                 "ok": True,
-                "hasKey": bool(API_KEY),
-                "keySource": KEY_SOURCE,
-                "keyMasked": mask(API_KEY),
+                "hasKey": bool(key),
+                "keySource": self.server.key_source,
+                "keyMasked": mask(key),
                 "pricePerRequest": PRICE_PER_REQUEST,
             })
             return
-        if p in ("/", "/index.html"):
-            self._send_file(STATIC_DIR / "index.html")
+        if p.startswith("/api/"):
+            self._send_json({"ok": False, "error": "未知接口"}, 404)
             return
-        rel = p.lstrip("/")
-        target = (STATIC_DIR / rel).resolve()
-        if STATIC_DIR.resolve() in target.parents or target.parent == STATIC_DIR.resolve():
-            self._send_file(target)
-        else:
+        if "\x00" in p:
             self._send_json({"ok": False, "error": "非法路径"}, 403)
+            return
+        if p in ("/", "/index.html"):
+            self._send_file(self.server.static_dir / "index.html")
+            return
+        rel = urllib.parse.unquote(p).lstrip("/\\")
+        if "\x00" in rel:
+            self._send_json({"ok": False, "error": "非法路径"}, 403)
+            return
+        root = self.server.static_dir
+        try:
+            target = (root / rel).resolve()
+            target.relative_to(root)
+        except (ValueError, OSError):
+            self._send_json({"ok": False, "error": "非法路径"}, 403)
+            return
+        self._send_file(target)
 
     def do_POST(self):  # noqa: N802
-        p = self.path.split("?")[0]
+        p = self.path.split("?", 1)[0]
         if p not in ("/api/search", "/api/fetch"):
             self._send_json({"ok": False, "error": "未知接口"}, 404)
             return
-        if not API_KEY:
+        if not self.server.api_key:
             self._send_json({"ok": False, "error":
                              "没有找到 DeepSeek API Key。请设环境变量 DEEPSEEK_API_KEY，"
                              "或写一行到 %USERPROFILE%\\.deepseek_key，再重启本服务。"
@@ -271,14 +365,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             payload = self._read_json()
         except Exception as e:  # noqa: BLE001
-            self._send_json({"ok": False, "error": "请求体不是合法 JSON：%s" % e}, 400)
+            self._send_json({"ok": False, "error": redact("请求体不是合法 JSON 对象：%s" % e, self.server.api_key)}, 400)
             return
 
         kind = "search" if p == "/api/search" else "fetch"
         t0 = time.time()
 
         if kind == "search":
-            query = (payload.get("query") or "").strip()
+            query = str(payload.get("query") or "").strip()
             if not query:
                 self._send_json({"ok": False, "error": "query 不能为空"}, 400)
                 return
@@ -300,7 +394,7 @@ class Handler(BaseHTTPRequestHandler):
             ckey = ("s", body["query"], body["count"], body["need_content"],
                     body.get("ori_question", ""), body.get("localization", ""))
         else:
-            url = (payload.get("url") or "").strip()
+            url = str(payload.get("url") or "").strip()
             if not url:
                 self._send_json({"ok": False, "error": "url 不能为空"}, 400)
                 return
@@ -318,11 +412,15 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
-        status, data, err = call_api(kind, body)
+        status, data, err = call_api(
+            kind, body,
+            api_key=self.server.api_key,
+            upstream_base=self.server.upstream_base,
+            timeout=self.server.http_timeout,
+        )
         latency = int((time.time() - t0) * 1000)
 
         ok = status == 200
-        # 「只有返回 200 且产生结果才计费」——按官方口径判断
         billable = False
         if ok:
             if kind == "search":
@@ -333,41 +431,44 @@ class Handler(BaseHTTPRequestHandler):
         if ok:
             CACHE.put(ckey, data)
 
+        out_status = 200 if ok else (status if status and 400 <= status <= 599 else 502)
         self._send_json({
             "ok": ok,
             "cached": False,
             "billable": billable,
             "latencyMs": latency,
-            "status": status,
-            "error": err if not ok else None,
+            "status": out_status if not ok else status,
+            "error": redact(err, self.server.api_key) if not ok else None,
             "data": data if ok else None,
             "pricePerRequest": PRICE_PER_REQUEST,
-        }, 200 if ok else (status or 502))
+        }, out_status)
 
 
 def main():
-    global API_KEY, KEY_SOURCE
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--upstream-base", default=None,
+                    help="覆盖上游 API base URL（默认 https://api.deepseek.com，也可用 DEEPSEARCH_UPSTREAM）")
     ap.add_argument("--allow-dsh-credentials", action="store_true",
                     help="允许从 DSH 凭据库读取 DEEPSEEK_API_KEY（默认不读）")
     args = ap.parse_args()
-    API_KEY, KEY_SOURCE = load_api_key(allow_dsh=args.allow_dsh_credentials)
+    key, source = resolve_api_key(allow_dsh=args.allow_dsh_credentials)
+    upstream = resolve_upstream_base(args.upstream_base)
 
     print("=" * 62)
     print(" DeepSearch 网页版 · 本地服务")
     print("=" * 62)
-    print(" 密钥来源 : %s   %s" % (KEY_SOURCE or "未找到", mask(API_KEY)))
-    if not API_KEY:
-        print(" ⚠ 没有密钥，页面能开但搜索会报错。设置方法见 README。")
+    print(" 密钥来源 : %s   %s" % (source or "未找到", mask(key)))
+    if not key:
+        print(" 提示：没有密钥，页面能开但搜索会报错。设置方法见 README。")
     print(" 地址     : http://%s:%d" % (args.host, args.port))
+    print(" 上游     : %s" % upstream)
     print(" 计费口径 : 成功请求 5 元/千次（count 拉满 50 不额外计费）")
     print(" Ctrl+C 停止")
     print("=" * 62)
 
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    srv.daemon_threads = True
+    srv = Server((args.host, args.port), api_key=key, key_source=source, upstream_base=upstream)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

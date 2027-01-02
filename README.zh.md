@@ -59,7 +59,8 @@ python server.py --port 8888
 ```
 deepsearch-web/
 ├─ server.py           # 本地服务：静态托管 + 两个代理接口 + TTL 缓存
-├─ start.bat           # ASCII + CRLF，双击即用
+├─ start.bat           # ASCII + LF，双击即用
+├─ ci/test.yml         # CI 模板（需复制到 .github/workflows/ 启用）
 ├─ README.md           # 英文版
 ├─ README.zh.md        # 本文件
 ├─ LICENSE
@@ -68,6 +69,25 @@ deepsearch-web/
    ├─ style.css
    └─ app.js
 ```
+
+## 上游地址覆盖（测试 / 本地网关用）
+
+默认代理到 `https://api.deepseek.com`。可通过 `--upstream-base` 参数或环境变量
+`DEEPSEARCH_UPSTREAM` 覆盖上游 base URL（命令行参数优先，结尾斜杠会归一化去掉）。
+例如：`python server.py --upstream-base http://127.0.0.1:9000`。
+
+## 测试
+
+零第三方依赖，直接用标准库运行：
+
+```
+python -B -m unittest discover -s tests -v
+```
+
+**测试口径（Testing scope）：** 全部测试只对本机 `127.0.0.1` 随机端口上的本地 mock 上游运行，
+**未调用真实 DeepSeek 搜索/抓取 API**（因为测试刻意使用假密钥、不走公网）。测试不会读取你真实的
+`.deepseek_key` 或凭据库（显式传入临时用户目录）。CI 模板位于 `ci/test.yml`
+（`permissions: contents: read`，Python 3.10–3.12 matrix），需复制到 `.github/workflows/` 后启用。
 
 ## 边界（说清楚，不装作能）
 
