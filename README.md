@@ -60,7 +60,8 @@ The same query is served from a **local** cache for 10 minutes (the page marks i
 ```
 deepsearch-web/
 ├─ server.py           # local server: static hosting + two proxy endpoints + TTL cache
-├─ start.bat           # ASCII + CRLF, double-click to run
+├─ start.bat           # ASCII + LF, double-click to run
+├─ ci/test.yml         # GitHub Actions template (copy to .github/workflows/)
 ├─ README.md           # this file
 ├─ README.zh.md        # Chinese version
 ├─ LICENSE
@@ -69,6 +70,26 @@ deepsearch-web/
    ├─ style.css
    └─ app.js
 ```
+
+## Upstream override (for testing / local gateways)
+
+By default the server proxies to `https://api.deepseek.com`. You can override the base URL with
+`--upstream-base` or the environment variable `DEEPSEARCH_UPSTREAM` (the CLI flag wins; trailing slashes
+are stripped). Example: `python server.py --upstream-base http://127.0.0.1:9000`.
+
+## Testing
+
+Run the offline test suite with the standard library only:
+
+```
+python -B -m unittest discover -s tests -v
+```
+
+**Testing scope:** all tests run against local mock servers bound to `127.0.0.1` on random ports.
+They **do not call the real DeepSeek Search / Fetch API**, because they deliberately use fake keys and
+no public network. Tests never read your real `.deepseek_key` or credential store (temporary home
+directories are passed explicitly). A GitHub Actions template is provided at `ci/test.yml`
+(`permissions: contents: read`, Python 3.10–3.12 matrix); copy it to `.github/workflows/` to enable CI.
 
 ## Boundaries (stated plainly)
 
